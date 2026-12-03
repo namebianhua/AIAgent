@@ -39,6 +39,7 @@ class AgentConfig:
     # 余弦分数的绝对值不可跨模型比较，写死一个数字会在换 embedding 模型后失效
     # （要么噪音全过线，要么有效结果全被滤掉），所以默认交给库内标定值。
     rag_min_score: Optional[float] = None
+    # rag_min_score: Optional[float] = 0.7  # 经验库召回门槛（余弦分数），None = 沿用经验库标定值
     rag_max_chars: int = 2400     # 注入内容总长度上限
     rag_collections: Optional[List[str]] = None  # 留空用引擎默认库
     # 第五阶段：注入检索是否走混合检索（查询改写 + BM25 + RRF）。
@@ -318,21 +319,23 @@ class Agent:
                      避免每个计划步骤都重复检索）。传 None 时本函数自己检索。
         """
         steps_limit = int(max_steps or self.config.max_steps)
-
+        print(f"[run_task任务开始] {goal}，最大步数={steps_limit}", flush=True)
         # ---- 第二阶段：知识注入（带着知识回答）----
         if rag_context is None:
             knowledge = self._build_rag_context(goal)
             experience = self._build_experience_context(goal)
+            print(f"[_build_rag_context] 自动检索知识库/经验库，注入 {len(knowledge)} / {len(experience)} 字", flush=True)
         else:
             knowledge, experience = rag_context, ""
         self.last_rag_context = knowledge
         self.last_experience_context = experience
-
+        print(f"[knowledge]={knowledge}，[experience]={experience}", flush=True)
         system_parts = [
             self.config.system_prompt,
-            self.registry.to_prompt(),
+            # self.registry.to_prompt(),
             _FORMAT_RULES,
         ]
+        print(f"[system_parts] {system_parts}", flush=True)
         if knowledge:
             system_parts.append(knowledge)
         if experience:
@@ -343,7 +346,7 @@ class Agent:
             {"role": "system", "content": system},
             {"role": "user", "content": goal},
         ]
-
+        print(f"[messages] :{messages}", flush=True)
         if on_event is not None and (knowledge or experience):
             self._notify(
                 on_event,
@@ -367,6 +370,7 @@ class Agent:
 
         for step in range(1, steps_limit + 1):
             # 可中断点：停止则立刻收尾；暂停则原地等待（当前步已完成的观测已进 trace）
+            print(f"[run_task] step {step}，consecutive_failures={consecutive_failures}, repeats={repeats}, bad_format={bad_format}", flush=True)
             if self.control is not None:
                 try:
                     self.control.checkpoint()
@@ -400,6 +404,7 @@ class Agent:
                 break
 
             action = _extract_tool_json(content)
+            print(f"[step {step}] 模型输出：{content[:200]}，解析工具调用：{action}", flush=True)
             if action is None:
                 # 模型想调工具但 JSON 不合法：把格式错误回灌，让它自己修
                 bad_format += 1
@@ -435,7 +440,7 @@ class Agent:
             tool_name = action.get("tool")
             tool_args = action.get("args") or {}
             self._note_parse(resp, ok=True)
-
+            print(f"[step {step}] 模型想调用工具：{tool_name}，参数：{tool_args}", flush=True)
             sig = json.dumps([tool_name, tool_args], ensure_ascii=False, sort_keys=True)
             # 只有“上一次同样的调用是成功的”才累计重复，否则交给失败计数器处理
             if sig == last_sig and last_ok:

@@ -45,6 +45,14 @@
     <button class="btn ghost icon" id="optBtn" title="运行选项">⚙</button>
   </header>
 
+  <div class="session-bar">
+    <span class="session-label">会话</span>
+    <select id="sessionSelect" class="session-select" title="切换持久化会话"></select>
+    <button class="btn small ghost" id="newSessionBtn">新建</button>
+    <button class="btn small ghost" id="resumeSessionBtn" title="继续上一轮未完成任务">继续上次</button>
+    <span class="session-hint" id="sessionHint"></span>
+  </div>
+
   <div class="opt-panel hidden" id="optPanel">
     <label><input type="checkbox" id="optAutonomous"> 自主模式（拆步骤 + 验收）</label>
     <label><input type="checkbox" id="optSnapshot"> 任务前打快照</label>
@@ -59,6 +67,13 @@
 
   <!-- 运行视图 -->
   <section class="view" id="view-run">
+    <div class="session-history" id="sessionHistory" hidden>
+      <div class="session-history-head">
+        <span>会话历史</span>
+        <button class="link" id="toggleHistoryBtn">收起</button>
+      </div>
+      <div class="session-history-body" id="sessionHistoryBody"></div>
+    </div>
     <div class="flow-head">
       <span class="chip" id="taskChip">—</span>
       <span class="goal-text" id="goalText">还没有任务</span>

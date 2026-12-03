@@ -36,6 +36,7 @@ class AutoConfig:
     exp_k: int = 2
     # None = 沿用经验库标定出的门槛；写死数字会在换 embedding 模型后失效
     exp_min_score: Optional[float] = None
+    # exp_min_score: Optional[float] = 0.7  # 经验库召回门槛（余弦分数），None = 沿用经验库标定值
 
 
 class AutonomousAgent:
@@ -87,7 +88,7 @@ class AutonomousAgent:
             autonomous=True,
             model=self.agent.gateway.describe(),
         )
-
+        print(f"[自主任务run] {goal}", flush=True)
         experience = ""
         recalled: List[Dict[str, Any]] = []
         if cfg.recall_k > 0:

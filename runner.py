@@ -105,7 +105,7 @@ class RunOptions:
     rag_top_k: int = 3
     # None = 沿用各知识库标定出的门槛（推荐）。余弦分数不可跨模型比较，
     # 写死会在换 embedding 模型后失效，故默认交给库内标定值。
-    rag_min_score: Optional[float] = None
+    rag_min_score: Optional[float] = 0.7  # 经验库召回门槛（余弦分数），None = 沿用经验库标定值
     # 第五阶段：混合检索（查询改写 + BM25 + RRF），解决口语查询与文档术语的词汇鸿沟。
     # 代价：每条查询多一次本地小模型改写（约 0.5~2s，有进程内缓存）。
     rag_hybrid: bool = True
@@ -115,7 +115,7 @@ class RunOptions:
     exp_collection: str = "agent_experience"
     exp_include_failures: bool = True  # 失败任务也存（踩过的坑同样有价值）
     exp_top_k: int = 2
-    exp_min_score: Optional[float] = None  # None = 沿用经验库标定门槛
+    exp_min_score: Optional[float] = 0.7  # None = 沿用经验库标定门槛
 
     def to_dict(self) -> Dict[str, Any]:
         return {k: v for k, v in self.__dict__.items()}
@@ -499,6 +499,7 @@ def execute(
     system_prompt = XHS_SYSTEM_PROMPT if opts.use_xhs else DEFAULT_SYSTEM_PROMPT
     if opts.full_computer:
         system_prompt += COMPUTER_SYSTEM_ADDENDUM
+        print("[提示] 电脑操控模式已开启，模型可直接操作整台电脑，请谨慎使用！")
     # 第三阶段：告诉模型知识库工具该怎么用、什么时候用
     if opts.rag_tools and (rag_engine is not None or experience is not None):
         try:
@@ -507,7 +508,7 @@ def execute(
             system_prompt += RAG_TOOL_GUIDANCE
         except Exception:
             pass
-
+        print("[提示] 知识库工具已注册，模型可在任务中调用 rag_search / rag_ingest / rag_status")
     agent = Agent(
         config=AgentConfig(
             system_prompt=system_prompt,
@@ -531,7 +532,7 @@ def execute(
         rag=rag_engine if opts.rag_inject else None,
         experience=experience,
     )
-
+    print(f"[任务启动] {goal}，模式={opts.mode}")
     if control is not None:
         control.ask_on_failure = bool(opts.pause_on_failure)
 
@@ -558,8 +559,10 @@ def execute(
                 control=control,
             )
             result = auto.run(goal)
+            print(f"[自主任务结束] {goal}，结果：{result.get('stop_reason')}, ok={result.get('ok')}", flush=True)
         else:
             result = agent.run_task(goal, max_steps=opts.max_steps, on_event=on_event)
+            print(f"[任务结束] {goal}，结果：{result.get('stop_reason')}, ok={result.get('ok')}", flush=True)
             result["ok"] = result.get("stop_reason") == "finished"
             result["autonomous"] = False
             result["task_id"] = logger.task_id

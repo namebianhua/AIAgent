@@ -18,6 +18,8 @@ DEFAULT_ALLOWED_CMDS = {
     "git", "node", "npm", "npx", "go", "cargo", "java", "javac",
     "ls", "dir", "cat", "type", "head", "tail", "grep", "find", "wc",
     "echo", "curl", "mkdir", "copy", "move", "del", "rm", "rmdir", "rd",
+    "start", "tasklist", "taskkill", "ps", "kill", "top", "htop","ui_open_app", "taskmgr",
+    "ffmpeg", "ffprobe", "convert", "magick", "identify",
 }
 
 # 出现即拒绝的 shell 元字符（防命令拼接/重定向逃逸）

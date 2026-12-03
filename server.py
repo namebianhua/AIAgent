@@ -30,6 +30,7 @@ from confirm_gate import TRUST_FILE, ConfirmBroker
 from computer_tools import computer_tool_names
 from control import RunControl
 from runner import RunOptions, build_local_client, describe_models, execute
+from session_service import SessionService
 from skills import delete_skill, load_skills
 from task_memory import MemoryStore
 from tracing import list_traces, read_trace
@@ -52,6 +53,10 @@ class Job:
         self.options = options
         self.control = control
         self.gate = gate
+        self.session_id = ""
+        self.session_input = goal
+        self.session_mode = "auto"
+        self.session_turn = 0
 
         self.status = "queued"  # queued|running|paused|waiting_confirm|waiting_action|done|failed|cancelled
         self.created = datetime.now().isoformat(timespec="seconds")
@@ -368,6 +373,9 @@ class Job:
             return {
                 "id": self.id,
                 "goal": self.goal,
+                "session_id": self.session_id,
+                "session_input": self.session_input,
+                "session_turn": self.session_turn,
                 "status": self.status,
                 "created": self.created,
                 "started": self.started,
@@ -419,6 +427,11 @@ class TaskManager:
         self.demo = demo
         self.executor = executor or execute
         self.jobs: Dict[str, Job] = {}
+        self.sessions = SessionService(
+            workspace=base_options.workspace,
+            default_options=base_options,
+            executor=self.executor,
+        )
         # 共享的本地通道探针：/api/model/status 用它探活，不在任务线程里建连接
         self.ollama = build_local_client(base_options)
         self._order: List[str] = []
@@ -433,10 +446,20 @@ class TaskManager:
         goal: str,
         autonomous: Optional[bool] = None,
         overrides: Optional[Dict[str, Any]] = None,
+        session_id: str = "",
+        session_mode: str = "auto",
     ) -> Job:
         opts = RunOptions(**{**self.base.to_dict(), **(overrides or {})})
         if autonomous is not None:
             opts.autonomous = bool(autonomous)
+        if session_id:
+            # 会话和工作区绑定：避免 Job 显示 A 目录、实际在 B 目录执行
+            requested = Path(str(opts.workspace)).expanduser().resolve()
+            if requested != self.sessions.runtime.workspace:
+                raise ValueError(
+                    f"会话 {session_id} 绑定工作区 {self.sessions.runtime.workspace}，"
+                    f"不能为它覆盖 workspace={requested}"
+                )
         with self._lock:
             job_id = datetime.now().strftime("%H%M%S") + f"-{len(self.jobs) + 1:03d}"
             while job_id in self.jobs:
@@ -452,6 +475,9 @@ class TaskManager:
                 scope="computer" if opts.full_computer else "workspace",
             )
             job = Job(job_id, goal, opts, control, gate)
+            job.session_id = session_id
+            job.session_input = goal
+            job.session_mode = session_mode
             gate._emit = job.emit
             control._emit = job.emit
             self.jobs[job_id] = job
@@ -484,6 +510,11 @@ class TaskManager:
             except Exception as e:  # 工作线程绝不能死
                 job.status = "failed"
                 job.error = f"{type(e).__name__}: {e}"
+                if job.session_id:
+                    try:
+                        self.sessions.fail_active_turn(job.session_id, job.error)
+                    except Exception:
+                        pass
                 job.emit({"event": "log", "level": "error", "message": job.error})
                 job.emit(
                     {
@@ -519,14 +550,27 @@ class TaskManager:
                 }
             )
 
-        result = self.executor(
-            job.goal,
-            job.options,
-            emit=job.emit,
-            should_stop=job.control.should_stop,
-            control=job.control,
-            gate=job.gate,
-        )
+        if job.session_id:
+            result = self.sessions.run_turn(
+                job.session_id,
+                job.session_input,
+                options=job.options,
+                mode=job.session_mode,
+                emit=job.emit,
+                should_stop=job.control.should_stop,
+                control=job.control,
+                gate=job.gate,
+            )
+            job.session_turn = int(result.get("session_turn") or 0)
+        else:
+            result = self.executor(
+                job.goal,
+                job.options,
+                emit=job.emit,
+                should_stop=job.control.should_stop,
+                control=job.control,
+                gate=job.gate,
+            )
         job.result = result
         job.answer = str(result.get("answer") or "")
         job.ok = bool(result.get("ok"))
@@ -747,6 +791,37 @@ def make_handler(manager: TaskManager):
                     return self._json(MemoryStore(root_dir / ".agent" / "memory.db").stats())
                 except Exception as e:
                     return self._error(f"{type(e).__name__}: {e}", 500)
+            if path == "/api/sessions":
+                try:
+                    return self._json(
+                        {"sessions": manager.sessions.list_sessions(limit=int(q.get("limit") or 30))}
+                    )
+                except Exception as e:
+                    return self._error(f"{type(e).__name__}: {e}", 500)
+            if path == "/api/session":
+                sid = q.get("id", "")
+                try:
+                    return self._json(
+                        manager.sessions.show(
+                            sid,
+                            message_limit=int(q.get("messages") or 20),
+                            turn_limit=int(q.get("turns") or 10),
+                        )
+                    )
+                except KeyError:
+                    return self._error("session 不存在", 404)
+                except Exception as e:
+                    return self._error(f"{type(e).__name__}: {e}", 500)
+            if path == "/api/session/messages":
+                sid = q.get("id", "")
+                try:
+                    return self._json(
+                        {"messages": manager.sessions.messages(sid, limit=int(q.get("limit") or 100))}
+                    )
+                except KeyError:
+                    return self._error("session 不存在", 404)
+                except Exception as e:
+                    return self._error(f"{type(e).__name__}: {e}", 500)
             if path == "/api/trust":
                 return self._trust()
             if path == "/api/trust/policies":
@@ -767,6 +842,58 @@ def make_handler(manager: TaskManager):
             q = self._query()
             data = self._body()
 
+            if path == "/api/sessions":
+                try:
+                    sid = manager.sessions.create(str(data.get("title") or ""))
+                    return self._json({"ok": True, "session_id": sid}, 201)
+                except Exception as e:
+                    return self._error(f"{type(e).__name__}: {e}", 500)
+            if path == "/api/session/resume":
+                sid = str(data.get("session_id") or "").strip()
+                if not sid:
+                    return self._error("session_id 不能为空", 400)
+                if manager.sessions.get(sid) is None:
+                    return self._error("session 不存在", 404)
+                last = manager.sessions.last_turn(sid)
+                if last is None:
+                    return self._error("该会话还没有任务，无法 resume；请直接用 /api/run 发起新任务", 400)
+                if last and last.get("status") == "done" and last.get("ok"):
+                    return self._json(
+                        {
+                            "ok": True,
+                            "resumed": False,
+                            "stop_reason": "already_finished",
+                            "answer": last.get("answer") or "",
+                            "session_id": sid,
+                            "session_turn": last.get("turn_index"),
+                        }
+                    )
+                if last and str(last.get("status")) in ("running", "waiting_confirm", "waiting_action"):
+                    return self._error(
+                        "上一轮仍在运行或等待确认；如确认进程已崩溃，请先调用 /api/session/recover",
+                        409,
+                    )
+                instruction = str(data.get("instruction") or "继续上一次未完成的任务。").strip()
+                try:
+                    job = manager.submit(
+                        instruction,
+                        overrides={},
+                        session_id=sid,
+                        session_mode="continue",
+                    )
+                except Exception as e:
+                    return self._error(f"{type(e).__name__}: {e}", 400)
+                return self._json(
+                    {"ok": True, "resumed": True, "task_id": job.id, "session_id": sid},
+                    202,
+                )
+            if path == "/api/session/recover":
+                sid = str(data.get("session_id") or "").strip()
+                try:
+                    count = manager.sessions.recover_stale(sid or None)
+                    return self._json({"ok": True, "recovered": count})
+                except Exception as e:
+                    return self._error(f"{type(e).__name__}: {e}", 500)
             if path in ("/api/run", "/run"):
                 return self._run(data)
             if path in ("/api/stop", "/cancel"):
@@ -812,6 +939,9 @@ def make_handler(manager: TaskManager):
                 return
             path = urlparse(self.path).path
             q = self._query()
+            if path == "/api/session":
+                sid = q.get("id", "")
+                return self._json({"ok": manager.sessions.delete(sid)})
             if path == "/api/skills":
                 ok = delete_skill(root_dir / ".agent", q.get("name", ""))
                 return self._json({"ok": ok})
@@ -887,6 +1017,7 @@ def make_handler(manager: TaskManager):
                     "features": {
                         "xhs": opts.use_xhs,
                         "memory": opts.use_memory,
+                        "sessions": True,
                         "skills": opts.use_skills,
                         "critic": opts.use_critic,
                         "demo": manager.demo,
@@ -915,12 +1046,28 @@ def make_handler(manager: TaskManager):
             if isinstance(merged.get("workspace"), str) and merged["workspace"].strip():
                 overrides["workspace"] = merged["workspace"].strip()
 
+            session_id = str(data.get("session_id") or "").strip()
+            session_mode = str(data.get("session_mode") or "auto").strip().lower()
+            if session_mode not in ("auto", "new", "continue"):
+                return self._error("session_mode 只能是 auto/new/continue", 400)
+            if session_id and manager.sessions.get(session_id) is None:
+                return self._error("session 不存在", 404)
+
             autonomous = merged.get("autonomous")
             try:
-                job = manager.submit(goal, autonomous=None if autonomous is None else bool(autonomous), overrides=overrides)
+                job = manager.submit(
+                    goal,
+                    autonomous=None if autonomous is None else bool(autonomous),
+                    overrides=overrides,
+                    session_id=session_id,
+                    session_mode=session_mode,
+                )
             except Exception as e:
                 return self._error(f"{type(e).__name__}: {e}", 400)
-            self._json({"task_id": job.id, "status": job.status}, 202)
+            self._json(
+                {"task_id": job.id, "status": job.status, "session_id": job.session_id},
+                202,
+            )
 
         def _job(self, data: Dict[str, Any], q: Dict[str, str]) -> Optional[Job]:
             job_id = str(data.get("task_id") or q.get("id") or "")

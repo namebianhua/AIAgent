@@ -47,7 +47,8 @@ _META_FILE = "embed_meta.json"
 DEFAULT_EMBED_MODEL = "bge-m3"
 
 # 默认相关度门槛（bge-m3 中文场景经验起点，请用 calibrate_scores 按语料标定）
-DEFAULT_MIN_SCORE = 0.35
+# DEFAULT_MIN_SCORE = 0.35
+DEFAULT_MIN_SCORE = 0.60
 
 # 分块算法版本。参与内容指纹计算（见 RagEngine._content_hash）。
 # **每次修改分块逻辑都必须递增**，否则重新入库会被幂等检查判为 unchanged 而静默跳过，

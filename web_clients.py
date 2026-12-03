@@ -39,12 +39,14 @@ class BaseWebModelClient:
             return
         try:
             from playwright.sync_api import sync_playwright
+            # from playwright.async_api import async_playwright
         except ImportError as e:  # 给出可执行的修复提示
             raise RuntimeError(
                 "网页模式需要 playwright：请先执行 "
                 "`pip install playwright` 和 `playwright install chromium`"
             ) from e
         self._playwright = sync_playwright().start()
+        # self._playwright = async_playwright().start()
         try:
             self._browser = self._playwright.chromium.launch(headless=self.headless)
             self._page = self._browser.new_page()

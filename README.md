@@ -33,6 +33,18 @@ python -m venv .venv
 
 `--demo` 用一个脚本化假模型跑真实链路：真的建沙箱、真的调工具、真的写文件、真的走确认闸门，只是模型输出是预置的。用来熟悉交互最快，也是自检脚本的基础。
 
+### 2.1 会话持久化与接续（已集成）
+
+控制台顶部会话栏支持新建/切换会话、查看最近一轮历史、失败后「继续上次」。默认库在 `<workspace>/.agent/sessions.db`，不进入 Git。
+
+```bash
+# 离线自检
+.venv/Scripts/python.exe session_selfcheck.py
+.venv/Scripts/python.exe session_http_selfcheck.py
+```
+
+设计、接口、调试与回滚说明见 [docs/SESSION-SYSTEM-2026-11-20.md](docs/SESSION-SYSTEM-2026-11-20.md)。
+
 ### 3. 接真实模型
 
 ```bash

@@ -36,6 +36,11 @@
     openCards: new Set(),
     endedTask: null,
     confirmTimer: null,
+    sessionId: localStorage.getItem('fa.session') || '',
+    sessions: [],
+    sessionLast: null,
+    sessionMessages: [],
+    sessionHistoryOpen: true,
   };
 
   const STATUS_TEXT = {
@@ -105,6 +110,205 @@
       throw new Error(msg);
     }
     return data;
+  }
+
+  // ------------------------------------------------------------------
+  // 会话
+  // ------------------------------------------------------------------
+  const SESSION_STATUS = {
+    running: '运行中', waiting_confirm: '等待确认', waiting_action: '等待处理',
+    done: '完成', failed: '失败', cancelled: '已停止', interrupted: '已中断',
+  };
+
+  function currentSession() {
+    return S.sessions.find((s) => s.id === S.sessionId) || null;
+  }
+
+  function renderSessionSelect() {
+    const sel = $('sessionSelect');
+    if (!sel) return;
+    if (!S.sessions.length) {
+      sel.innerHTML = '<option value="">（暂无会话）</option>';
+      sel.value = '';
+      return;
+    }
+    sel.innerHTML = S.sessions.map((s) => {
+      const title = s.title || '未命名会话';
+      const turns = Number(s.turn_count || 0);
+      return `<option value="${esc(s.id)}">${esc(title)} · ${turns}轮</option>`;
+    }).join('');
+    sel.value = S.sessionId;
+  }
+
+  function renderSessionHistory() {
+    const box = $('sessionHistory');
+    const body = $('sessionHistoryBody');
+    if (!box || !body) return;
+    const msgs = S.sessionMessages || [];
+    if (!msgs.length || !S.sessionHistoryOpen) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    body.innerHTML = msgs.slice(-12).map((m) => {
+      const role = m.role === 'user' ? 'user' : 'assistant';
+      const who = role === 'user' ? '你' : 'Agent';
+      const text = String(m.content || '').slice(0, 900);
+      return `<div class="session-msg ${role}"><span class="who">${who}</span>${esc(text)}</div>`;
+    }).join('');
+    $('toggleHistoryBtn').textContent = '收起';
+  }
+
+  function updateSessionHint() {
+    const hint = $('sessionHint');
+    const btn = $('resumeSessionBtn');
+    if (!hint || !btn) return;
+    const t = S.sessionLast;
+    hint.className = 'session-hint';
+    if (!S.sessionId) {
+      hint.textContent = '还没有会话，运行任务会自动创建';
+      btn.disabled = true;
+      return;
+    }
+    if (!t) {
+      hint.textContent = '新会话，等待第一轮任务';
+      btn.disabled = true;
+      return;
+    }
+    const status = t.status || (t.ok ? 'done' : 'failed');
+    const text = SESSION_STATUS[status] || status;
+    hint.textContent = `第 ${t.turn_index || '?'} 轮 · ${text} · ${t.task_id || '—'}`;
+    const canResume = !t.ok && ['failed', 'cancelled', 'interrupted', 'waiting_confirm', 'waiting_action'].includes(status);
+    hint.classList.toggle('warn', canResume);
+    hint.classList.toggle('err', status === 'failed');
+    btn.disabled = !canResume;
+    btn.title = canResume ? '继续上一轮未完成任务' : '上一轮已完成；直接输入新任务即可';
+  }
+
+  async function loadSessionDetail() {
+    if (!S.sessionId) {
+      S.sessionLast = null;
+      S.sessionMessages = [];
+      renderSessionHistory();
+      updateSessionHint();
+      return;
+    }
+    try {
+      const d = await api(
+        `/api/session?id=${encodeURIComponent(S.sessionId)}&messages=20&turns=10`,
+        { quiet: true },
+      );
+      S.sessionMessages = d.messages || [];
+      S.sessionLast = (d.turns && d.turns[0]) || null;
+      renderSessionHistory();
+      updateSessionHint();
+
+      // 尽量恢复最近一轮的卡片时间线；内存里没有该 task 时只展示会话消息
+      if (S.sessionLast && S.sessionLast.task_id) {
+        try {
+          const view = await api(`/api/task?id=${encodeURIComponent(S.sessionLast.task_id)}`, { quiet: true });
+          if (view && view.timeline) {
+            S.taskId = view.id;
+            S.endedTask = null;
+            resetFlow(view.goal || '');
+            reconcileSnapshot(view);
+            $('taskChip').textContent = view.id;
+            setStatus(view.status || 'idle');
+          }
+        } catch (_) {
+          showEmptyState();
+          S.taskId = null;
+          setStatus('idle');
+        }
+      } else {
+        showEmptyState();
+        S.taskId = null;
+        setStatus('idle');
+      }
+    } catch (e) {
+      S.sessionLast = null;
+      S.sessionMessages = [];
+      renderSessionHistory();
+      updateSessionHint();
+    }
+  }
+
+  async function refreshSessionState(createIfEmpty = false) {
+    try {
+      const d = await api('/api/sessions?limit=50', { quiet: true });
+      S.sessions = d.sessions || [];
+      if (!S.sessions.some((s) => s.id === S.sessionId)) {
+        S.sessionId = S.sessions[0] ? S.sessions[0].id : '';
+      }
+      if (!S.sessionId && createIfEmpty) {
+        const created = await api('/api/sessions', { method: 'POST', body: { title: '' } });
+        S.sessionId = created.session_id;
+        S.sessions = [{ id: S.sessionId, title: '未命名会话', turn_count: 0 }];
+      }
+      if (S.sessionId) localStorage.setItem('fa.session', S.sessionId);
+      else localStorage.removeItem('fa.session');
+      renderSessionSelect();
+      await loadSessionDetail();
+    } catch (_) {
+      // 服务未启动或接口异常时不阻断原有控制台
+    }
+  }
+
+  async function refreshSessionMeta() {
+    try {
+      const d = await api('/api/sessions?limit=50', { quiet: true });
+      S.sessions = d.sessions || [];
+      if (!S.sessions.some((s) => s.id === S.sessionId)) {
+        S.sessionId = S.sessions[0] ? S.sessions[0].id : S.sessionId;
+      }
+      renderSessionSelect();
+      if (!S.sessionId) return;
+      const detail = await api(
+        `/api/session?id=${encodeURIComponent(S.sessionId)}&messages=20&turns=10`,
+        { quiet: true },
+      );
+      S.sessionMessages = detail.messages || [];
+      S.sessionLast = (detail.turns && detail.turns[0]) || null;
+      renderSessionHistory();
+      updateSessionHint();
+    } catch (_) { /* 刷新失败不影响当前任务 */ }
+  }
+
+  async function ensureSession() {
+    if (S.sessionId && currentSession()) return S.sessionId;
+    await refreshSessionState(true);
+    return S.sessionId;
+  }
+
+  async function newSession() {
+    try {
+      const d = await api('/api/sessions', { method: 'POST', body: { title: '' } });
+      S.sessionId = d.session_id;
+      localStorage.setItem('fa.session', S.sessionId);
+      await refreshSessionState(false);
+      toast('已新建会话', 'ok');
+    } catch (_) { /* api() 已提示 */ }
+  }
+
+  async function resumeSession() {
+    if (!S.sessionId) return;
+    try {
+      const d = await api('/api/session/resume', {
+        method: 'POST',
+        body: { session_id: S.sessionId },
+      });
+      if (!d.resumed) {
+        toast(d.answer || '上一轮已完成', 'info');
+        await loadSessionDetail();
+        return;
+      }
+      S.taskId = d.task_id;
+      S.endedTask = null;
+      $('taskChip').textContent = d.task_id || '—';
+      setStatus('running');
+      toast('正在继续上一轮任务', 'info');
+      connect(d.task_id);
+    } catch (_) { /* api() 已提示 */ }
   }
 
   // ------------------------------------------------------------------
@@ -183,6 +387,17 @@
     $('flow').innerHTML = '';
     $('goalText').textContent = goalText || '还没有任务';
     $('taskChip').textContent = '—';
+  }
+
+  function showEmptyState() {
+    resetFlow('');
+    $('flow').innerHTML = `
+      <div class="empty">
+        <span class="big">◈</span>
+        左侧输入目标，点「运行」开始。<br>
+        每一步都会变成一张卡片：<code>工具名 + 关键参数</code>，点开看完整输入输出。<br>
+        高危操作会弹窗等你确认；失败可以 <code>重试 / 跳过 / 改参数</code>。
+      </div>`;
   }
 
   function cardKey(ev) {
@@ -523,6 +738,7 @@
         updateBadges();
         toast(ok ? '任务完成' : `任务结束：${ev.stop_reason || '失败'}`, ok ? 'ok' : 'warn', 5000);
         loadHistoryQuiet();
+        refreshSessionMeta();
         break;
       }
       default:
@@ -751,6 +967,10 @@
         : status === 'done' ? 'live' : ''
     );
     $('pStatus').textContent = text;
+    const busy = ['running', 'paused', 'waiting_confirm', 'waiting_action', 'stopping'].includes(status);
+    $('sessionSelect').disabled = busy;
+    $('newSessionBtn').disabled = busy;
+    if (busy) $('resumeSessionBtn').disabled = true;
     if (status === 'done' || status === 'failed' || status === 'cancelled') {
       $('pauseBtn').disabled = true;
       $('stopBtn').disabled = true;
@@ -919,12 +1139,23 @@
     S.usage = { est_tokens: 0, tool_calls: 0, turns: 0 };
     S.elapsedMs = 0;
     S.endedTask = null;
+    let sid = '';
+    try {
+      sid = await ensureSession();
+    } catch (_) { /* 会话接口失败不阻断旧任务路径 */ }
     resetFlow(goal);
     S.taskId = null;
     setStatus('running');
 
     try {
-      const d = await api('/api/run', { method: 'POST', body: { goal, options } });
+      const d = await api('/api/run', {
+        method: 'POST',
+        body: { goal, options, session_id: sid, session_mode: 'auto' },
+      });
+      if (d.session_id) {
+        S.sessionId = d.session_id;
+        localStorage.setItem('fa.session', S.sessionId);
+      }
       S.taskId = d.task_id;
       $('taskChip').textContent = d.task_id;
       connect(d.task_id);
@@ -1392,6 +1623,21 @@
     $('stopBtn').onclick = stopTask;
     $('pauseBtn').onclick = pauseTask;
     $('optBtn').onclick = () => $('optPanel').classList.toggle('hidden');
+    $('sessionSelect').onchange = async (e) => {
+      const sid = e.target.value || '';
+      if (!sid || sid === S.sessionId) return;
+      S.sessionId = sid;
+      localStorage.setItem('fa.session', sid);
+      S.endedTask = null;
+      await loadSessionDetail();
+    };
+    $('newSessionBtn').onclick = newSession;
+    $('resumeSessionBtn').onclick = resumeSession;
+    $('toggleHistoryBtn').onclick = () => {
+      S.sessionHistoryOpen = !S.sessionHistoryOpen;
+      $('toggleHistoryBtn').textContent = S.sessionHistoryOpen ? '收起' : '展开';
+      renderSessionHistory();
+    };
     $('refreshTree').onclick = () => loadTree('.');
     $('snapNow').onclick = () => api('/api/snapshot', { method: 'POST', body: {} })
       .then((d) => { toast(d.ok ? `已创建 ${d.snapshot}` : '快照失败', d.ok ? 'ok' : 'err'); loadSnapshots(); });
@@ -1526,6 +1772,7 @@
     loadTree('.');
     loadSnapshots();
     loadTrust();
+    await refreshSessionState(true);
     setStatus('idle');
   }
 

@@ -29,7 +29,7 @@ class OllamaConfig:
     num_ctx: int = 8192
     temperature: float = 0.2
     keep_alive: str = "5m"
-    timeout: int = 120  # 本地模型也要设超时，防止 GGUF 卡死整个任务线程
+    timeout: int = 240  # 本地模型也要设超时，防止 GGUF 卡死整个任务线程
 
 
 class OllamaClient:
